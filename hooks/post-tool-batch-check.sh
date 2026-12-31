@@ -1,61 +1,16 @@
 #!/usr/bin/env bash
 # post-tool-batch-check.sh — PostToolBatch enforcement hook
-# Enforces: GR-NEW-33 (pre-flight declaration must appear before diagnostic tool calls)
-# Reads the transcript to verify visible "Pre-flight:" text appeared in Claude's
-# response before any diagnostic Bash commands in this batch.
-# Fail-open: exits 0 (allow) on any parse error or if transcript unreadable.
+# Enforces: GR-NEW-33 (pre-flight declaration must accompany diagnostic tool calls)
+# If this batch ran a diagnostic Bash command, "Pre-flight:" must appear in Claude's
+# visible text since the user's last message. If not, the turn is stopped.
+# The commands have already run by then: this event cannot prevent them.
+# The transcript can lag behind, so the check waits up to about 3 seconds for this batch.
+# Sub-agents are skipped: transcript_path is always the main session's file.
+# Fail-open: exits 0 (allow) on any error, or if this batch never shows up.
 
-INPUT="$(cat 2>/dev/null)" || exit 0
+HOOK_INPUT="$(cat 2>/dev/null)" python3 << 'PYEOF' 2>/dev/null
+import json, os, re, sys, time
 
-TRANSCRIPT=$(echo "$INPUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("transcript_path",""))' 2>/dev/null) || TRANSCRIPT=""
-
-[ -n "$TRANSCRIPT" ] && [ -f "$TRANSCRIPT" ] || exit 0
-
-python3 - "$TRANSCRIPT" << 'PYEOF'
-import json, re, sys
-
-transcript_path = sys.argv[1]
-
-try:
-    with open(transcript_path, 'r') as f:
-        lines = f.readlines()
-except Exception:
-    sys.exit(0)
-
-# Parse all JSONL entries
-messages = []
-for line in lines:
-    line = line.strip()
-    if not line:
-        continue
-    try:
-        messages.append(json.loads(line))
-    except Exception:
-        continue
-
-# Find the most recent assistant message
-last_assistant = None
-for msg in reversed(messages):
-    # Claude Code transcripts use 'type' field or 'role' field
-    if msg.get('type') == 'assistant' or msg.get('role') == 'assistant':
-        last_assistant = msg
-        break
-
-if last_assistant is None:
-    sys.exit(0)
-
-# Extract text and tool_use blocks from the assistant message
-content = last_assistant.get('content', [])
-if isinstance(content, str):
-    response_text = content
-    tool_uses = []
-elif isinstance(content, list):
-    response_text = ' '.join(c.get('text', '') for c in content if isinstance(c, dict) and c.get('type') == 'text')
-    tool_uses = [c for c in content if isinstance(c, dict) and c.get('type') == 'tool_use']
-else:
-    sys.exit(0)
-
-# Check if any diagnostic Bash commands were in this batch
 DIAGNOSTIC_RE = re.compile(
     r'docker\s+(exec|logs)\b'
     r'|grep.*(-[iElE]+).*(\.log|/logs?/|error|warn|buffer|transcode)'
@@ -65,34 +20,80 @@ DIAGNOSTIC_RE = re.compile(
     r'|ls -la .*\.sock',
     re.IGNORECASE | re.MULTILINE
 )
+PREFLIGHT_RE = re.compile(r'Pre-flight\b[^\n]{0,20}:', re.IGNORECASE)
 
-has_diagnostic = False
-for tu in tool_uses:
-    if tu.get('name') == 'Bash':
-        cmd = tu.get('input', {}).get('command', '')
-        if DIAGNOSTIC_RE.search(cmd):
-            has_diagnostic = True
+
+def blocks(entry):
+    content = (entry.get('message') or {}).get('content', [])
+    if isinstance(content, str):
+        return [{'type': 'text', 'text': content}]
+    return [c for c in content if isinstance(c, dict)]
+
+
+def is_user_message(entry):
+    if entry.get('type') != 'user' or entry.get('isMeta'):
+        return False
+    origin = entry.get('origin')
+    if isinstance(origin, dict) and origin.get('kind') != 'human':
+        return False
+    kinds = {c.get('type') for c in blocks(entry)}
+    return 'text' in kinds and 'tool_result' not in kinds
+
+
+def turn_text(path, ids):
+    """Claude's text since the user's last message, or None if this batch is not there yet."""
+    text, seen = [], False
+    with open(path, errors='replace') as f:
+        for line in f:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if entry.get('isSidechain'):
+                continue
+            if is_user_message(entry):
+                text, seen = [], False
+            elif entry.get('type') == 'assistant':
+                for c in blocks(entry):
+                    if c.get('type') == 'text':
+                        text.append(c.get('text', ''))
+                    elif c.get('type') == 'tool_use' and c.get('id') in ids:
+                        seen = True
+    return '\n'.join(text) if seen else None
+
+
+def main():
+    d = json.loads(os.environ['HOOK_INPUT'])
+    if d.get('agent_id'):
+        return
+    calls = d.get('tool_calls') or []
+    ids = {c.get('tool_use_id') for c in calls
+           if c.get('tool_name') == 'Bash'
+           and DIAGNOSTIC_RE.search((c.get('tool_input') or {}).get('command', ''))}
+    if not ids:
+        return
+    deadline = time.time() + 3
+    while True:
+        text = turn_text(d['transcript_path'], ids)
+        if text is not None or time.time() > deadline:
             break
+        time.sleep(0.3)
+    if text is None or PREFLIGHT_RE.search(text):
+        return
+    print(json.dumps({
+        'decision': 'block',
+        'reason': (
+            'BLOCKED GR-NEW-33 (pre-flight declaration): a diagnostic command ran without a '
+            '"Pre-flight: diagnostic source confirmed — [source]" line in the visible text. '
+            'State the methodology source before continuing.'
+        )
+    }))
 
-if not has_diagnostic:
-    sys.exit(0)
 
-# If diagnostic commands present, require "Pre-flight:" in response text
-PREFLIGHT_RE = re.compile(r'Pre-flight\s*:', re.IGNORECASE)
-if not PREFLIGHT_RE.search(response_text):
-    result = {
-        'hookSpecificOutput': {
-            'hookEventName': 'PostToolBatch',
-            'decision': 'block',
-            'reason': (
-                'BLOCKED GR-NEW-33 (pre-flight declaration): Diagnostic tool calls '
-                'were issued without a "Pre-flight: diagnostic source confirmed — [source]" '
-                'declaration in the response text. State the methodology source before '
-                'issuing diagnostic commands, then re-issue them.'
-            )
-        }
-    }
-    print(json.dumps(result))
-
-sys.exit(0)
+try:
+    main()
+except Exception:
+    pass
 PYEOF
+
+exit 0

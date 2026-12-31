@@ -65,8 +65,11 @@ for f in gate0-pretool.sh gate0-posttool.sh gate0-subagent-start.sh restart-gate
 done
 
 # Self-update: replace this script with the repo's latest version
-cp "$CLONE_DIR/hooks/restore-config.sh" "$CLAUDE_DIR/hooks/restore-config.sh" 2>/dev/null || true
-chmod +x "$CLAUDE_DIR/hooks/restore-config.sh" 2>/dev/null || true
+# Written beside the running script, then swapped in one step, so this run keeps reading the old copy.
+SELF="$CLAUDE_DIR/hooks/restore-config.sh"
+cp "$CLONE_DIR/hooks/restore-config.sh" "$SELF.new" 2>/dev/null \
+    && chmod +x "$SELF.new" 2>/dev/null \
+    && mv -f "$SELF.new" "$SELF" 2>/dev/null || true
 
 # Self-heal: re-register required hooks if missing from settings.json
 python3 << 'PYEOF'
