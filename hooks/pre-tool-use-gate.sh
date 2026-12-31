@@ -35,8 +35,8 @@ if [ "$TOOL_NAME" = "Bash" ]; then
     fi
 
     # GATE 2 — GR-NEW-31: Diagnostic investigation source gate
-    # Triggers on docker exec/logs, log file greps, journalctl
-    if echo "$CMD" | grep -qE "(docker (exec|logs)\b|grep.*(-[iElE]+).*(\.log|/logs?/|error|warn|buffer|transcode)|journalctl.*docker|find.*plex.*\.log)"; then
+    # Triggers on docker exec/logs, log file greps, journalctl, and user/permission checks (id, groups, getent, stat, sockets)
+    if echo "$CMD" | grep -qE "(docker (exec|logs)\b|grep.*(-[iElE]+).*(\.log|/logs?/|error|warn|buffer|transcode)|journalctl.*docker|find.*plex.*\.log|(^|[;&|])\s*(id|groups|getent|stat)\b|ls -la .*\.sock)"; then
         if [ ! -s /tmp/diagnostic-source ]; then
             deny "BLOCKED GR-NEW-31 (diagnostic source gate): No methodology source set for this investigation. Run first: echo 'source: [URL or document description]' > /tmp/diagnostic-source"
         fi

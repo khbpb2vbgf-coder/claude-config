@@ -4,7 +4,7 @@
 # Self-healing behaviours:
 # - Retries the clone 3 times with backoff (transient network resilience)
 # - Updates this script itself from the repo (improvements propagate automatically)
-# - Re-registers PreToolUse, PostToolBatch, and UserPromptSubmit hooks if
+# - Re-registers the constraint, gate, gate0 and restart-gate hooks if
 #   missing from settings.json (guards against the file being reset)
 #
 # Always exits 0 — never blocks session start.
@@ -57,6 +57,12 @@ chmod +x "$CLAUDE_DIR/hooks/pre-tool-use-gate.sh" 2>/dev/null || true
 # Restore PostToolBatch check hook
 cp "$CLONE_DIR/hooks/post-tool-batch-check.sh" "$CLAUDE_DIR/hooks/post-tool-batch-check.sh" 2>/dev/null || true
 chmod +x "$CLONE_DIR/hooks/post-tool-batch-check.sh" 2>/dev/null || true
+
+# Restore the homelab-troubleshoot gate (gate0) and the restart gate (GAP-046, GAP-049)
+for f in gate0-pretool.sh gate0-posttool.sh gate0-subagent-start.sh restart-gate.py; do
+    cp "$CLONE_DIR/hooks/$f" "$CLAUDE_DIR/hooks/$f" 2>/dev/null || true
+    chmod +x "$CLAUDE_DIR/hooks/$f" 2>/dev/null || true
+done
 
 # Self-update: replace this script with the repo's latest version
 cp "$CLONE_DIR/hooks/restore-config.sh" "$CLAUDE_DIR/hooks/restore-config.sh" 2>/dev/null || true
@@ -115,6 +121,29 @@ already = any(
 if not already:
     ptb.append({"hooks": [{"type": "command", "command": batch_cmd, "timeout": 10}]})
     print("claude-config: PostToolBatch check hook re-registered")
+    changed = True
+
+# --- gate0 (homelab-troubleshoot) and restart gate ---
+for event, name, matcher in [
+    ("SubagentStart", "gate0-subagent-start.sh", None),
+    ("PreToolUse", "gate0-pretool.sh", None),
+    ("PostToolUse", "gate0-posttool.sh", None),
+    ("SessionStart", "restart-gate.py", "compact"),
+    ("PreToolUse", "restart-gate.py", None),
+    ("PostToolUse", "restart-gate.py", None),
+]:
+    path = hooks_dir / name
+    if not path.exists():
+        continue
+    entries = settings["hooks"].setdefault(event, [])
+    if any(os.path.expanduser(h.get("command", "")) == str(path)
+           for entry in entries for h in entry.get("hooks", [])):
+        continue
+    entry = {"hooks": [{"type": "command", "command": str(path), "timeout": 10}]}
+    if matcher:
+        entry["matcher"] = matcher
+    entries.append(entry)
+    print(f"claude-config: {event} {name} hook re-registered")
     changed = True
 
 if changed:

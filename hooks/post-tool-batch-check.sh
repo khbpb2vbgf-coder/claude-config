@@ -60,8 +60,10 @@ DIAGNOSTIC_RE = re.compile(
     r'docker\s+(exec|logs)\b'
     r'|grep.*(-[iElE]+).*(\.log|/logs?/|error|warn|buffer|transcode)'
     r'|journalctl.*docker'
-    r'|find.*plex.*\.log',
-    re.IGNORECASE
+    r'|find.*plex.*\.log'
+    r'|(^|[;&|])\s*(id|groups|getent|stat)\b'
+    r'|ls -la .*\.sock',
+    re.IGNORECASE | re.MULTILINE
 )
 
 has_diagnostic = False
